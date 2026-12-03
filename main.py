@@ -2333,7 +2333,13 @@ def run_batch_pipeline(
     batch_cluster_composition_name = f'{batch_name}_cluster_composition.tsv'
     batch_extra_files = [batch_cluster_composition_name]
 
-    if successful_batch_flumut_fastas:
+    # Mirror the per-sample enablement in run_pipeline_for_file: FluMut is on by
+    # default only in consensus mode, -off disables it, and -ff (applied last) wins.
+    batch_flumut_forced = bool(force_apps) and 'flumut' in force_apps
+    batch_flumut_off = bool(off_apps) and 'flumut' in off_apps
+    batch_flumut_enabled = batch_flumut_forced or (mode == 'consensus' and not batch_flumut_off)
+
+    if batch_flumut_enabled and successful_batch_flumut_fastas:
         batch_fasta_base = os.path.join(batch_artifact_root, f'{batch_name}_to_flumut_batch_tmp')
         batch_fasta_fp = f'{batch_fasta_base}.fasta'
         batch_excel_fp = os.path.join(batch_artifact_root, f'{batch_name}_flumut.xlsx')
@@ -2359,7 +2365,7 @@ def run_batch_pipeline(
         finally:
             if os.path.exists(batch_fasta_fp):
                 os.remove(batch_fasta_fp)
-    else:
+    elif batch_flumut_enabled:
         print('Skipping batch-wide FluMut workbook: no successful _to_flumut.fasta inputs were produced.')
 
     if write_tool_versions_tsv and batch_tool_versions:
@@ -2561,12 +2567,27 @@ def extract_segment_clusters(id_report_fp: str) -> dict[str, str]:
         if 'SEGMENT' not in df.columns or 'CLUSTER' not in df.columns:
             return segment_fields
 
+        # SEGMENT holds the segment number, either bare (``4``) or as a
+        # {segment_number: member_count} dict (``{'4': 10}``), as in redirector.
+        def _segment_name(value: Any) -> Optional[str]:
+            value = safe_literal_eval(value)
+            if isinstance(value, dict):
+                value = next(iter(value), None)
+            try:
+                return int_to_iupac.get(int(value))
+            except (TypeError, ValueError):
+                return None
+
+        df['_SEG_NAME'] = df['SEGMENT'].apply(_segment_name)
         for seg in iav_segments:
-            seg_rows = df[df['SEGMENT'] == seg]
-            if not seg_rows.empty:
-                clusters = seg_rows['CLUSTER'].dropna().astype(str).str.strip()
-                if not clusters.empty:
-                    segment_fields[f'{seg.lower()}_cluster'] = clusters.iloc[0]
+            clusters = (
+                df.loc[df['_SEG_NAME'] == seg, 'CLUSTER']
+                .dropna().astype(str).str.strip().str.lstrip('>').str.strip()
+            )
+            clusters = [c for c in dict.fromkeys(clusters) if c]
+            if clusters:
+                # Multi-sequence (-ss off) runs can hit several clusters per segment.
+                segment_fields[f'{seg.lower()}_cluster'] = ';'.join(clusters)
 
         return segment_fields
     except Exception:
